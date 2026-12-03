@@ -91,6 +91,12 @@ AUTO_REFRESH_SECONDS=0
 # Show a link to this GitHub repo in the HTML page (optional, disabled by default)
 GITHUB_REPO_LINK_SHOW="no"
 
+###### NTP clients list (chronyc clients) ######
+
+ENABLE_CLIENTS_STATS="no"   # Show the output of 'chronyc clients' (disabled by default)
+CLIENTS_MAX_ROWS=50         # Top N clients by NTP packets (0 = all)
+CLIENTS_MASK_IP="yes"       # Show only /24 (IPv4) or /48 (IPv6) prefixes
+
 ###### Graph regeneration intervals (in seconds) ######
 
 # Day graphs are always regenerated unless this is uncommented:
@@ -137,6 +143,10 @@ To avoid regenerating all graphs on every cron run, the script uses timestamp fi
 On first run all graphs are generated regardless of these values. To throttle day graphs, uncomment `GRAPH_REGEN_DAY` and set the interval in seconds.
 
 _Note: Chrony data is still collected and stored in the RRD database on every cron run. Here only the PNG graph generation is throttled._
+
+### NTP clients list
+
+Set `ENABLE_CLIENTS_STATS="yes"` to add the output of `chronyc clients` in a collapsible block.
 
 ### Display presets
 
