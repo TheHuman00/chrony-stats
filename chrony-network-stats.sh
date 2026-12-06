@@ -18,6 +18,9 @@ ENABLE_LOGGING="no"
 LOG_FILE="/var/log/chrony-network-stats.log"
 AUTO_REFRESH_SECONDS=0
 GITHUB_REPO_LINK_SHOW="no"
+ENABLE_CLIENTS_STATS="no"
+CLIENTS_MAX_ROWS=50
+CLIENTS_MASK_IP="yes"
 ###### Advanced Configuration ######
 CHRONY_ALLOW_DNS_LOOKUP="no"
 DISPLAY_PRESET="default"
@@ -79,6 +82,10 @@ EOF
 )
 
     log_message "INFO" "Preset '${DISPLAY_PRESET}' -> graph ${WIDTH}x${HEIGHT}, container ${container_px}px, font ${font_px}px"
+}
+
+html_escape() {
+    sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g'
 }
 
 validate_numeric() {
@@ -152,7 +159,7 @@ collect_chrony_data() {
     fi
 
     get_html() {
-        timeout "$TIMEOUT_SECONDS"s sudo chronyc $CHRONYC_OPTS "$1" -v 2>&1 | sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g' || {
+        timeout "$TIMEOUT_SECONDS"s sudo chronyc $CHRONYC_OPTS "$1" -v 2>&1 | html_escape || {
             log_message "ERROR" "Failed to collect chronyc $1 data"
             return 1
         }
@@ -162,10 +169,113 @@ collect_chrony_data() {
         log_message "ERROR" "Failed to collect chronyc tracking data"
         exit 1
     }
-    CHRONYC_TRACKING_HTML=$(echo "$RAW_TRACKING" | sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g')
+    CHRONYC_TRACKING_HTML=$(echo "$RAW_TRACKING" | html_escape)
     CHRONYC_SOURCES=$(get_html sources) || exit 1
     CHRONYC_SOURCESTATS=$(get_html sourcestats) || exit 1
     CHRONYC_SELECTDATA=$(get_html selectdata) || exit 1
+}
+
+mask_client_addresses() {
+    awk '
+        function mask_ipv4(addr,    octets) {
+            split(addr, octets, ".")
+            return octets[1] "." octets[2] "." octets[3] ".0/24"
+        }
+        function expand_ipv6(addr, groups,    pos, head, tail, head_groups, tail_groups, nh, nt, i) {
+            pos = index(addr, "::")
+            if (pos) {
+                head = substr(addr, 1, pos - 1)
+                tail = substr(addr, pos + 2)
+            } else {
+                head = addr
+                tail = ""
+            }
+            nh = (head == "") ? 0 : split(head, head_groups, ":")
+            nt = (tail == "") ? 0 : split(tail, tail_groups, ":")
+            for (i = 1; i <= nh; i++) groups[i] = head_groups[i]
+            for (i = nh + 1; i <= 8 - nt; i++) groups[i] = "0"
+            for (i = 1; i <= nt; i++) groups[8 - nt + i] = tail_groups[i]
+        }
+        function strip_trailing_zero_groups(prefix) {
+            sub(/(:0+)+$/, "", prefix)
+            return (prefix ~ /^0+$/) ? "" : prefix
+        }
+        function mask_ipv6(addr,    groups) {
+            expand_ipv6(addr, groups)
+            return strip_trailing_zero_groups(groups[1] ":" groups[2] ":" groups[3]) "::/48"
+        }
+        match($0, /^[^ ]+ +/) {
+            host = $1
+            if (host ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+                host = mask_ipv4(host)
+            } else if (index(host, ":")) {
+                host = mask_ipv6(host)
+            }
+            printf "%-" (RLENGTH - 1) "s %s\n", host, substr($0, RLENGTH + 1)
+            next
+        }
+        { print }
+    '
+}
+
+collect_chrony_clients() {
+    CHRONYC_CLIENTS_HTML=""
+    CLIENTS_SUMMARY=""
+
+    if [[ "$ENABLE_CLIENTS_STATS" != "yes" ]]; then
+        return 0
+    fi
+
+    log_message "INFO" "Collecting chronyc clients data..."
+
+    local raw status=0
+    raw=$(timeout "$TIMEOUT_SECONDS"s sudo chronyc -n clients 2>&1) || status=$?
+
+    local table_separator='^=+$'
+    if [[ $status -ne 0 ]] || ! grep -qE "$table_separator" <<<"$raw"; then
+        local reason
+        if [[ $status -eq 124 ]]; then
+            reason="timed out after ${TIMEOUT_SECONDS}s"
+        else
+            reason="${raw:-no output from chronyc}"
+        fi
+        log_message "WARNING" "Failed to collect chronyc clients data: $reason"
+        CHRONYC_CLIENTS_HTML=$(printf 'Client data unavailable: %s\n' "$reason" | html_escape)
+        CLIENTS_SUMMARY="(unavailable)"
+        return 0
+    fi
+
+    local header all_rows rows total shown
+    header=$(awk -v sep="$table_separator" '{ print } $0 ~ sep { exit }' <<<"$raw")
+    all_rows=$(awk -v sep="$table_separator" 'after_sep && NF { print } $0 ~ sep { after_sep = 1 }' <<<"$raw")
+    rows=$(LC_ALL=C sort -s -k2,2nr <<<"$all_rows" \
+        | awk -v max="$CLIENTS_MAX_ROWS" 'NF && (max == 0 || NR <= max)')
+    total=$(grep -c . <<<"$all_rows" || true)
+    shown=$(grep -c . <<<"$rows" || true)
+
+    if [[ "$CLIENTS_MASK_IP" != "no" ]]; then
+        rows=$(mask_client_addresses <<<"$rows")
+    fi
+
+    local table="$header"
+    [[ -n "$rows" ]] && table+=$'\n'"$rows"
+    if (( shown < total )); then
+        table+=$'\n'"... $(( total - shown )) more clients not shown (CLIENTS_MAX_ROWS=${CLIENTS_MAX_ROWS})"
+    fi
+    CHRONYC_CLIENTS_HTML=$(html_escape <<<"$table")
+
+    local noun="clients"
+    (( total == 1 )) && noun="client"
+    if (( shown < total )); then
+        CLIENTS_SUMMARY="top ${shown} of ${total} ${noun} by NTP packets"
+    else
+        CLIENTS_SUMMARY="${total} ${noun}"
+    fi
+    if [[ "$CLIENTS_MASK_IP" != "no" ]]; then
+        CLIENTS_SUMMARY+=", IPs masked"
+    fi
+
+    log_message "INFO" "Collected ${total} chrony clients (${shown} displayed)"
 }
 
 extract_chronyc_values() {
@@ -683,6 +793,20 @@ $CSS_CUSTOM_ROOT
             word-wrap: break-word;
             font-size: 0.8em;
         }
+        details {
+            margin-top: 25px;
+        }
+        summary {
+            cursor: pointer;
+        }
+        summary h3 {
+            display: inline;
+        }
+        .summary-note {
+            font-size: 0.75em;
+            font-weight: normal;
+            color: var(--secondary-text);
+        }
         footer {
             text-align: center;
             margin-top: 40px;
@@ -801,6 +925,19 @@ EOF
 
                 <h3>Command: <code>chronyc${CHRONYC_DISPLAY_OPTS} tracking</code></h3>
                 <pre><code>${CHRONYC_TRACKING_HTML}</code></pre>
+EOF
+
+    if [[ "$ENABLE_CLIENTS_STATS" == "yes" ]]; then
+        cat >>"$OUTPUT_DIR/$HTML_FILENAME" <<EOF
+
+                <details>
+                    <summary><h3>Command: <code>chronyc -n clients</code> <span class="summary-note">${CLIENTS_SUMMARY}</span></h3></summary>
+                    <pre><code>${CHRONYC_CLIENTS_HTML}</code></pre>
+                </details>
+EOF
+    fi
+
+    cat >>"$OUTPUT_DIR/$HTML_FILENAME" <<EOF
             </section>
         </main>
 
@@ -885,11 +1022,13 @@ main() {
     validate_numeric "$GRAPH_REGEN_MONTH" "GRAPH_REGEN_MONTH"
     validate_numeric "$GRAPH_REGEN_YEAR" "GRAPH_REGEN_YEAR"
     validate_numeric "$GRAPH_REGEN_NETWORK" "GRAPH_REGEN_NETWORK"
+    validate_numeric "$CLIENTS_MAX_ROWS" "CLIENTS_MAX_ROWS"
     configure_display_preset
     check_commands
     setup_directories
     generate_vnstat_images
     collect_chrony_data
+    collect_chrony_clients
     extract_chronyc_values
     create_rrd_database
     migrate_rrd_database
